@@ -1,0 +1,349 @@
+/*
+ * Field Node: a mock EV charger / home battery for the BLE Field Setup demo.
+ *
+ * Board:    any ESP32 dev board (ESP32-WROOM-32, ESP32-S3, ESP32-C3)
+ * Library:  NimBLE-Arduino 2.x  (Arduino Library Manager: "NimBLE-Arduino" by h2zero)
+ * Core:     arduino-esp32 3.x
+ *
+ * Implements the GATT table in docs/gatt-spec.md. The battery model mirrors
+ * core/src/main/kotlin/dev/fieldsetup/core/sim/SimulatedFieldNode.kt so the app
+ * behaves the same with real hardware and in demo mode.
+ *
+ * No real power electronics are involved: all telemetry is simulated.
+ */
+#include <Arduino.h>
+#include <NimBLEDevice.h>
+#include <WiFi.h>
+
+// ---- GATT UUIDs (keep in sync with FieldNodeGatt.kt) ---------------------------------------
+#define SERVICE_UUID        "bf7d0001-10c6-4b96-84a6-cfcf3cde2279"
+#define STATUS_UUID         "bf7d0002-10c6-4b96-84a6-cfcf3cde2279"
+#define CONFIG_UUID         "bf7d0003-10c6-4b96-84a6-cfcf3cde2279"
+#define WIFI_PROVISION_UUID "bf7d0004-10c6-4b96-84a6-cfcf3cde2279"
+#define WIFI_STATUS_UUID    "bf7d0005-10c6-4b96-84a6-cfcf3cde2279"
+#define COMMAND_UUID        "bf7d0006-10c6-4b96-84a6-cfcf3cde2279"
+
+static const uint8_t PROTOCOL_VERSION = 1;
+static const char* MODEL = "FN-ESP32-1";
+static const char* FIRMWARE = "1.0.0";
+
+#ifndef LED_BUILTIN
+#define LED_BUILTIN 2
+#endif
+
+// ---- Domain values (keep in sync with DeviceModels.kt) -------------------------------------
+enum OperatingState : uint8_t { IDLE = 0, CHARGING = 1, DISCHARGING = 2, FAULT = 3 };
+enum OperatingMode : uint8_t { AUTO = 0, CHARGE_ONLY = 1, DISCHARGE_ONLY = 2, MAINTENANCE = 3 };
+enum WifiState : uint8_t { WIFI_NOT_CONFIGURED = 0, WIFI_CONNECTING = 1, WIFI_CONNECTED = 2, WIFI_FAILED = 3 };
+
+enum Opcode : uint8_t { OP_CLEAR_FAULT = 0x01, OP_REBOOT = 0x02, OP_IDENTIFY = 0x03, OP_SIMULATE_FAULT = 0x10 };
+
+static const uint16_t FAULT_NONE = 0x0000;
+static const uint16_t MAX_POWER_LIMIT_W = 22000;
+static const int8_t RSSI_NONE = 0x7F;
+
+struct Config {
+  uint8_t mode = AUTO;
+  uint16_t maxPowerW = 7400;
+  uint8_t socMin = 10;
+  uint8_t socMax = 90;
+  uint16_t reportIntervalMs = 1000;
+};
+
+// ---- State ---------------------------------------------------------------------------------
+static Config config;
+static double soc = 55.0;
+static uint8_t opState = IDLE;
+static uint16_t faultCode = FAULT_NONE;
+static double voltage = 400.0;
+static double current = 0.0;
+static uint16_t sequence = 0;
+static uint32_t lastTickMs = 0;
+static uint32_t identifyUntilMs = 0;
+static bool rebootRequested = false;
+
+static uint8_t wifiState = WIFI_NOT_CONFIGURED;
+static uint32_t wifiStartedMs = 0;
+static const uint32_t WIFI_JOIN_TIMEOUT_MS = 15000;
+
+static const double CAPACITY_WH = 10000.0;
+static const double TIME_SCALE = 60.0;  // simulated battery runs 60x real time for demos
+
+static NimBLECharacteristic* statusChar;
+static NimBLECharacteristic* configChar;
+static NimBLECharacteristic* wifiStatusChar;
+
+// ---- Little-endian helpers -----------------------------------------------------------------
+static void putU16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
+static void putU32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (v >> (8 * i)) & 0xFF; }
+static uint16_t getU16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+
+// ---- Encoders (byte layouts documented in docs/gatt-spec.md) --------------------------------
+static void encodeStatus(uint8_t out[16]) {
+  uint32_t uptimeS = millis() / 1000;
+  int temperature = 25 + (int)(fabs(voltage * current) / 800.0);
+  out[0] = PROTOCOL_VERSION;
+  out[1] = opState;
+  putU16(out + 2, (uint16_t)lround(voltage * 10));
+  putU16(out + 4, (uint16_t)(int16_t)lround(current * 10));
+  out[6] = (uint8_t)constrain((int)soc, 0, 100);
+  out[7] = (uint8_t)(int8_t)temperature;
+  putU16(out + 8, faultCode);
+  putU32(out + 10, uptimeS);
+  putU16(out + 14, sequence);
+}
+
+static void encodeConfig(uint8_t out[8]) {
+  out[0] = PROTOCOL_VERSION;
+  out[1] = config.mode;
+  putU16(out + 2, config.maxPowerW);
+  out[4] = config.socMin;
+  out[5] = config.socMax;
+  putU16(out + 6, config.reportIntervalMs);
+}
+
+static void publishWifiStatus(bool notify) {
+  uint8_t out[2] = {wifiState, (uint8_t)RSSI_NONE};
+  if (wifiState == WIFI_CONNECTED) out[1] = (uint8_t)(int8_t)WiFi.RSSI();
+  wifiStatusChar->setValue(out, sizeof(out));
+  if (notify) wifiStatusChar->notify();
+}
+
+// ---- Validation: never trust the client (mirrors ConfigValidator.kt) -------------------------
+static bool validConfig(const Config& c) {
+  return c.mode <= MAINTENANCE && c.maxPowerW <= MAX_POWER_LIMIT_W && c.socMin <= 100 && c.socMax <= 100 &&
+         c.socMin < c.socMax && c.reportIntervalMs >= 200 && c.reportIntervalMs <= 10000;
+}
+
+// ---- Battery model (mirrors SimulatedFieldNode.kt) -------------------------------------------
+static uint8_t nextState() {
+  switch (config.mode) {
+    case MAINTENANCE: return IDLE;
+    case CHARGE_ONLY: return soc < config.socMax ? CHARGING : IDLE;
+    case DISCHARGE_ONLY: return soc > config.socMin ? DISCHARGING : IDLE;
+    default:  // AUTO: cycle inside the SOC window so the demo always shows movement
+      if (opState == CHARGING && soc >= config.socMax) return DISCHARGING;
+      if (opState == DISCHARGING && soc <= config.socMin) return CHARGING;
+      if (opState == CHARGING || opState == DISCHARGING) return opState;
+      return soc < config.socMax ? CHARGING : DISCHARGING;
+  }
+}
+
+static void updateBattery(uint32_t elapsedMs) {
+  if (faultCode != FAULT_NONE) {
+    opState = FAULT;
+    current = 0;
+    return;
+  }
+  opState = nextState();
+  double powerW = opState == CHARGING ? config.maxPowerW : opState == DISCHARGING ? -(double)config.maxPowerW : 0;
+  double hours = elapsedMs / 3600000.0 * TIME_SCALE;
+  soc = constrain(soc + powerW * hours / CAPACITY_WH * 100.0, 0.0, 100.0);
+  voltage = 360 + 0.8 * soc + random(-30, 31) / 100.0;
+  current = powerW / voltage;
+}
+
+// ---- Wi-Fi provisioning ----------------------------------------------------------------------
+// TLV: 0x01 SSID, 0x02 passphrase, 0x03 security. Unknown types are skipped for forward compatibility.
+static bool parseWifiTlv(const uint8_t* data, size_t len, String& ssid, String& pass) {
+  size_t i = 0;
+  bool haveSsid = false;
+  while (i + 2 <= len) {
+    uint8_t type = data[i], l = data[i + 1];
+    if (i + 2 + l > len) return false;  // truncated
+    const char* v = (const char*)(data + i + 2);
+    if (type == 0x01) { ssid = String(v, l); haveSsid = l >= 1 && l <= 32; }
+    else if (type == 0x02) { pass = String(v, l); }
+    i += 2 + l;
+  }
+  return haveSsid && i == len;
+}
+
+static void startWifiJoin(const String& ssid, const String& pass) {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid.c_str(), pass.length() ? pass.c_str() : nullptr);
+  wifiState = WIFI_CONNECTING;
+  wifiStartedMs = millis();
+  publishWifiStatus(true);
+  Serial.printf("[wifi] joining '%s'\n", ssid.c_str());  // never print the passphrase
+}
+
+static void pollWifi() {
+  if (wifiState != WIFI_CONNECTING) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiState = WIFI_CONNECTED;
+    Serial.printf("[wifi] connected, IP %s\n", WiFi.localIP().toString().c_str());
+    publishWifiStatus(true);
+  } else if (millis() - wifiStartedMs > WIFI_JOIN_TIMEOUT_MS) {
+    wifiState = WIFI_FAILED;
+    WiFi.disconnect(true);
+    Serial.println("[wifi] join failed");
+    publishWifiStatus(true);
+  }
+}
+
+// ---- BLE callbacks ---------------------------------------------------------------------------
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
+    Serial.printf("[ble] connected %s\n", info.getAddress().toString().c_str());
+  }
+  void onDisconnect(NimBLEServer* server, NimBLEConnInfo& info, int reason) override {
+    Serial.printf("[ble] disconnected, reason 0x%02X\n", reason);
+    NimBLEDevice::startAdvertising();
+  }
+  void onMTUChange(uint16_t mtu, NimBLEConnInfo& info) override { Serial.printf("[ble] MTU %u\n", mtu); }
+};
+
+class ConfigCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    NimBLEAttValue v = c->getValue();
+    const uint8_t* d = v.data();
+    Config next;
+    bool ok = v.length() == 8 && d[0] == PROTOCOL_VERSION;
+    if (ok) {
+      next.mode = d[1];
+      next.maxPowerW = getU16(d + 2);
+      next.socMin = d[4];
+      next.socMax = d[5];
+      next.reportIntervalMs = getU16(d + 6);
+      ok = validConfig(next);
+    }
+    if (ok) {
+      config = next;
+      Serial.printf("[cfg] mode=%u maxPower=%u soc=%u..%u interval=%u\n", config.mode, config.maxPowerW,
+                    config.socMin, config.socMax, config.reportIntervalMs);
+    } else {
+      // NimBLE-Arduino can't return an ATT error from onWrite, so restore the stored value.
+      // The app reads back after every write and reports the mismatch to the installer.
+      Serial.println("[cfg] rejected invalid config");
+    }
+    uint8_t out[8];
+    encodeConfig(out);
+    c->setValue(out, sizeof(out));
+  }
+};
+
+class WifiProvisionCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    NimBLEAttValue v = c->getValue();
+    String ssid, pass;
+    if (parseWifiTlv(v.data(), v.length(), ssid, pass)) {
+      startWifiJoin(ssid, pass);
+    } else {
+      wifiState = WIFI_FAILED;
+      publishWifiStatus(true);
+      Serial.println("[wifi] malformed provisioning payload");
+    }
+    uint8_t empty = 0;
+    c->setValue(&empty, 0);  // write-only: don't leave credentials readable in the attribute
+  }
+};
+
+class CommandCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    NimBLEAttValue v = c->getValue();
+    if (v.length() < 1) return;
+    const uint8_t* d = v.data();
+    switch (d[0]) {
+      case OP_CLEAR_FAULT:
+        faultCode = FAULT_NONE;
+        if (opState == FAULT) opState = IDLE;
+        break;
+      case OP_REBOOT:
+        rebootRequested = true;  // after the write response has gone out
+        break;
+      case OP_IDENTIFY:
+        identifyUntilMs = millis() + 5000;
+        break;
+      case OP_SIMULATE_FAULT:
+        if (v.length() == 3) {
+          faultCode = getU16(d + 1);
+          opState = FAULT;
+        }
+        break;
+      default:
+        Serial.printf("[cmd] unknown opcode 0x%02X\n", d[0]);
+    }
+  }
+};
+
+// ---- Setup / loop ----------------------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_BUILTIN, OUTPUT);
+  randomSeed(esp_random());
+
+  // Unique name per board from the MAC, e.g. "FN-1A2B".
+  uint64_t mac = ESP.getEfuseMac();
+  char name[12], serial[16];
+  snprintf(name, sizeof(name), "FN-%04X", (uint16_t)(mac >> 32));
+  snprintf(serial, sizeof(serial), "%012llX", mac);
+
+  NimBLEDevice::init(name);
+  NimBLEDevice::setMTU(185);
+  NimBLEServer* server = NimBLEDevice::createServer();
+  server->setCallbacks(new ServerCallbacks());
+
+  NimBLEService* svc = server->createService(SERVICE_UUID);
+  statusChar = svc->createCharacteristic(STATUS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  configChar = svc->createCharacteristic(CONFIG_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
+  NimBLECharacteristic* wifiProv = svc->createCharacteristic(WIFI_PROVISION_UUID, NIMBLE_PROPERTY::WRITE);
+  wifiStatusChar = svc->createCharacteristic(WIFI_STATUS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  NimBLECharacteristic* command = svc->createCharacteristic(COMMAND_UUID, NIMBLE_PROPERTY::WRITE);
+
+  configChar->setCallbacks(new ConfigCallbacks());
+  wifiProv->setCallbacks(new WifiProvisionCallbacks());
+  command->setCallbacks(new CommandCallbacks());
+
+  uint8_t buf[16];
+  encodeStatus(buf);
+  statusChar->setValue(buf, 16);
+  encodeConfig(buf);
+  configChar->setValue(buf, 8);
+  publishWifiStatus(false);
+  svc->start();
+
+  // Standard Device Information Service
+  NimBLEService* dis = server->createService("180A");
+  dis->createCharacteristic("2A24", NIMBLE_PROPERTY::READ)->setValue(std::string(MODEL));
+  dis->createCharacteristic("2A25", NIMBLE_PROPERTY::READ)->setValue(std::string(serial));
+  dis->createCharacteristic("2A26", NIMBLE_PROPERTY::READ)->setValue(std::string(FIRMWARE));
+  dis->start();
+
+  // Flags (3) + 128-bit service UUID (18) + name (9) = 30 bytes: fits one legacy advertisement,
+  // so phones that filter by UUID in hardware still see the name without a scan response.
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  adv->addServiceUUID(SERVICE_UUID);
+  adv->setName(std::string(name));
+  adv->start();
+
+  lastTickMs = millis();
+  Serial.printf("[ble] advertising as %s\n", name);
+}
+
+void loop() {
+  uint32_t now = millis();
+
+  if (now - lastTickMs >= config.reportIntervalMs) {
+    updateBattery(now - lastTickMs);
+    lastTickMs = now;
+    sequence++;
+    uint8_t buf[16];
+    encodeStatus(buf);
+    statusChar->setValue(buf, sizeof(buf));
+    statusChar->notify();  // no-op when no client has subscribed
+  }
+
+  pollWifi();
+
+  // Identify: fast blink; otherwise LED on while connected.
+  bool connected = NimBLEDevice::getServer()->getConnectedCount() > 0;
+  digitalWrite(LED_BUILTIN, now < identifyUntilMs ? (now / 100) % 2 : connected);
+
+  if (rebootRequested) {
+    delay(200);
+    ESP.restart();
+  }
+  delay(10);
+}
