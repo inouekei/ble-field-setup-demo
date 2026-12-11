@@ -135,8 +135,7 @@ docs/       GATT specification
 ## About
 
 Built by **Kei Inoue**, an Android (Kotlin) engineer who has worked on apps that connect to hardware
-(BLE, QR), including device communication in the energy sector.
-Open to remote contract work on BLE proof-of-concepts and field commissioning apps.
+(BLE, QR), with earlier experience in energy and telecom projects.
 
 ## License
 
