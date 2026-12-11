@@ -125,6 +125,8 @@ docs/       GATT specification
 
 ## Known limitations
 
+- Verified so far in demo mode (Android emulator). End-to-end testing against the ESP32 firmware on real
+  hardware is in progress.
 - The link is not encrypted, so Wi-Fi credentials are sent in clear over BLE. A production device should
   require LE Secure Connections pairing. This is left out to keep the demo easy to run.
 - One device at a time; no background or foreground-service connection.
