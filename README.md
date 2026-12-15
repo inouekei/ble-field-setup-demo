@@ -96,11 +96,15 @@ shared by the unit tests.
 
 ### 2. With an ESP32 (about ¥1,500 / $10)
 
-1. Install the [Arduino IDE](https://www.arduino.cc/en/software), the **esp32** board package (3.x)
+1. Install the [Arduino IDE](https://www.arduino.cc/en/software), the **esp32** board package (3.x or 4.x)
    and the **NimBLE-Arduino** library (2.x) from the Library Manager.
 2. Open `firmware/field_node_esp32/field_node_esp32.ino`, select your board, and upload.
+   If the upload fails on a board with a CH340 USB chip, lower the upload speed to 115200.
 3. The board advertises as `FN-XXXX`. Open the app, tap **Scan**, and connect.
    The serial monitor (115200 baud) logs connections, config writes and Wi-Fi joins.
+
+Tested end to end with an ESP32-WROOM-32 DevKit V1 board (esp32 core 4.0.0, NimBLE-Arduino 2.6.0)
+and an Android 14 phone.
 
 ### 3. With a second phone instead of an ESP32
 
@@ -125,8 +129,6 @@ docs/       GATT specification
 
 ## Known limitations
 
-- Verified so far in demo mode (Android emulator). End-to-end testing against the ESP32 firmware on real
-  hardware is in progress.
 - The link is not encrypted, so Wi-Fi credentials are sent in clear over BLE. A production device should
   require LE Secure Connections pairing. This is left out to keep the demo easy to run.
 - One device at a time; no background or foreground-service connection.
