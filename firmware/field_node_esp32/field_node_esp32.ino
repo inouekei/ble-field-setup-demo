@@ -3,7 +3,8 @@
  *
  * Board:    any ESP32 dev board (ESP32-WROOM-32, ESP32-S3, ESP32-C3)
  * Library:  NimBLE-Arduino 2.x  (Arduino Library Manager: "NimBLE-Arduino" by h2zero)
- * Core:     arduino-esp32 3.x
+ *           Adafruit SSD1306 2.x (only for boards with a 128x64 OLED; set HAS_OLED to 0 to drop it)
+ * Core:     arduino-esp32 3.x or 4.x
  *
  * Implements the GATT table in docs/gatt-spec.md. The battery model mirrors
  * core/src/main/kotlin/dev/fieldsetup/core/sim/SimulatedFieldNode.kt so the app
@@ -14,6 +15,26 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <WiFi.h>
+
+// Optional 0.96" SSD1306 OLED (128x64, I2C). Boards without one are detected at boot and skip it.
+#ifndef HAS_OLED
+#define HAS_OLED 1
+#endif
+#if HAS_OLED
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#ifndef OLED_SDA
+#define OLED_SDA 21
+#endif
+#ifndef OLED_SCL
+#define OLED_SCL 22
+#endif
+#define OLED_ADDR 0x3C
+static Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+static bool oledReady = false;
+static uint32_t lastDrawMs = 0;
+#endif
 
 // ---- GATT UUIDs (keep in sync with FieldNodeGatt.kt) ---------------------------------------
 #define SERVICE_UUID        "bf7d0001-10c6-4b96-84a6-cfcf3cde2279"
@@ -69,6 +90,7 @@ static const uint32_t WIFI_JOIN_TIMEOUT_MS = 15000;
 static const double CAPACITY_WH = 10000.0;
 static const double TIME_SCALE = 60.0;  // simulated battery runs 60x real time for demos
 
+static char bleName[12];
 static NimBLECharacteristic* statusChar;
 static NimBLECharacteristic* configChar;
 static NimBLECharacteristic* wifiStatusChar;
@@ -268,16 +290,90 @@ class CommandCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+// ---- OLED status screen ------------------------------------------------------------------------
+#if HAS_OLED
+static const char* stateLabel() {
+  switch (opState) {
+    case CHARGING: return "Charging";
+    case DISCHARGING: return "Discharging";
+    case FAULT: return "FAULT";
+    default: return "Idle";
+  }
+}
+
+static const char* wifiLabel() {
+  switch (wifiState) {
+    case WIFI_CONNECTING: return "joining";
+    case WIFI_CONNECTED: return "connected";
+    case WIFI_FAILED: return "failed";
+    default: return "not set";
+  }
+}
+
+static void setupOled() {
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.beginTransmission(OLED_ADDR);
+  if (Wire.endTransmission() != 0) {  // nothing answered at 0x3C: board has no display
+    Serial.println("[oled] not found, running without display");
+    return;
+  }
+  oledReady = oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  if (!oledReady) Serial.println("[oled] init failed");
+}
+
+// Redraws at most 4 times a second. Identify inverts the screen in step with the LED.
+static void drawOled(uint32_t now, bool connected, bool identifying) {
+  if (!oledReady || now - lastDrawMs < 250) return;
+  lastDrawMs = now;
+  oled.clearDisplay();
+  oled.setTextColor(SSD1306_WHITE);
+
+  oled.setTextSize(1);
+  oled.setCursor(0, 0);
+  oled.print(bleName);
+  oled.setCursor(128 - 6 * 9, 0);
+  oled.print(connected ? "connected" : "advertis.");
+  oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
+
+  oled.setTextSize(2);
+  oled.setCursor(0, 16);
+  oled.printf("%3d%%", constrain((int)soc, 0, 100));
+  oled.setTextSize(1);
+  oled.setCursor(56, 16);
+  oled.print(stateLabel());
+  oled.setCursor(56, 26);
+  oled.printf("%+.2f kW", voltage * current / 1000.0);
+
+  oled.setCursor(0, 40);
+  oled.printf("%.1f V  %+.1f A", voltage, current);
+  oled.setCursor(0, 54);
+  if (faultCode != FAULT_NONE) {
+    oled.printf("Fault 0x%04X", faultCode);
+  } else {
+    oled.printf("Wi-Fi: %s", wifiLabel());
+  }
+
+  oled.invertDisplay(identifying && (now / 100) % 2);
+  oled.display();
+}
+#endif
+
 // ---- Setup / loop ----------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
   pinMode(LED_BUILTIN, OUTPUT);
   randomSeed(esp_random());
+  // Keep provisioned Wi-Fi credentials in RAM only, so a demo board never stores a real passphrase in flash.
+  WiFi.persistent(false);
+#if HAS_OLED
+  setupOled();
+#endif
 
   // Unique name per board from the MAC, e.g. "FN-1A2B".
   uint64_t mac = ESP.getEfuseMac();
-  char name[12], serial[16];
-  snprintf(name, sizeof(name), "FN-%04X", (uint16_t)(mac >> 32));
+  char serial[16];
+  snprintf(bleName, sizeof(bleName), "FN-%04X", (uint16_t)(mac >> 32));
+  const char* name = bleName;
   snprintf(serial, sizeof(serial), "%012llX", mac);
 
   NimBLEDevice::init(name);
@@ -339,7 +435,11 @@ void loop() {
 
   // Identify: fast blink; otherwise LED on while connected.
   bool connected = NimBLEDevice::getServer()->getConnectedCount() > 0;
-  digitalWrite(LED_BUILTIN, now < identifyUntilMs ? (now / 100) % 2 : connected);
+  bool identifying = now < identifyUntilMs;
+  digitalWrite(LED_BUILTIN, identifying ? (now / 100) % 2 : connected);
+#if HAS_OLED
+  drawOled(now, connected, identifying);
+#endif
 
   if (rebootRequested) {
     delay(200);

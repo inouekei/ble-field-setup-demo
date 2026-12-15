@@ -97,7 +97,9 @@ shared by the unit tests.
 ### 2. With an ESP32 (about ¥1,500 / $10)
 
 1. Install the [Arduino IDE](https://www.arduino.cc/en/software), the **esp32** board package (3.x or 4.x)
-   and the **NimBLE-Arduino** library (2.x) from the Library Manager.
+   and the **NimBLE-Arduino** library (2.x) from the Library Manager. For boards with a 0.96" SSD1306 OLED,
+   also install **Adafruit SSD1306**; the screen then shows the device name, connection, SOC, power and Wi-Fi
+   state. Boards without a display are detected at boot and run without it.
 2. Open `firmware/field_node_esp32/field_node_esp32.ino`, select your board, and upload.
    If the upload fails on a board with a CH340 USB chip, lower the upload speed to 115200.
 3. The board advertises as `FN-XXXX`. Open the app, tap **Scan**, and connect.
