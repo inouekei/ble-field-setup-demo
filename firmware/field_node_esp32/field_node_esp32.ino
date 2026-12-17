@@ -13,6 +13,8 @@
  * Security: every Field Node characteristic requires an encrypted, authenticated link
  * (LE Secure Connections, passkey entry, bonding). The 6-digit passkey is random per pairing
  * and is shown only on the OLED and the serial monitor, so pairing proves physical access.
+ * New phones can pair only for 2 minutes after a short press of the BOOT button; already bonded
+ * phones reconnect at any time. Holding BOOT for 5 seconds forgets every bonded phone.
  * See docs/security.md.
  *
  * No real power electronics are involved: all telemetry is simulated.
@@ -52,6 +54,8 @@ static uint32_t lastDrawMs = 0;
 static const uint8_t PROTOCOL_VERSION = 1;
 static const char* MODEL = "FN-ESP32-1";
 static const char* FIRMWARE = "2.0.0";
+
+#define PAIR_BUTTON_PIN 0  // the BOOT button on most dev boards (pressed = LOW)
 
 #ifndef LED_BUILTIN
 #define LED_BUILTIN 2
@@ -105,6 +109,15 @@ static const uint32_t PASSKEY_SHOW_MS = 60000;  // how long the code stays on th
 static uint32_t displayedPasskey = 0;
 static uint32_t passkeyShownAtMs = 0;
 static bool passkeyVisible = false;
+
+static const uint32_t PAIRING_WINDOW_MS = 120000;
+static const uint32_t FORGET_HOLD_MS = 5000;
+static uint32_t pairingOpenUntilMs = 0;   // 0 = closed
+static volatile bool rejectPairing = false;  // set from the BLE task, handled in loop()
+static uint32_t buttonDownAtMs = 0;
+static bool forgetDone = false;
+
+static bool pairingWindowOpen() { return pairingOpenUntilMs != 0 && (int32_t)(pairingOpenUntilMs - millis()) > 0; }
 
 // ---- Little-endian helpers -----------------------------------------------------------------
 static void putU16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
@@ -231,6 +244,12 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   // stack picks "passkey entry": we show a code and the installer types it on the phone.
   // A fresh random code each time: a fixed code printed in a manual would let anyone pair.
   uint32_t onPassKeyDisplay() override {
+    if (!pairingWindowOpen()) {
+      // Not in pairing mode: show nothing and drop the link from loop(). The phone's pairing fails.
+      Serial.println("[sec] pairing attempt outside the pairing window, rejected");
+      rejectPairing = true;
+      return esp_random() % 1000000;  // must return something; nobody ever sees it
+    }
     displayedPasskey = esp_random() % 1000000;
     passkeyShownAtMs = millis();
     passkeyVisible = true;
@@ -248,6 +267,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
       return;
     }
     Serial.printf("[sec] secured: bonded=%d key=%u bytes\n", info.isBonded(), info.getSecKeySize());
+    pairingOpenUntilMs = 0;  // one phone per button press
   }
 };
 
@@ -324,6 +344,43 @@ class CommandCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+// ---- Pairing button --------------------------------------------------------------------------
+// Short press: open the pairing window. Hold 5 s: forget all bonded phones (e.g. a lost phone,
+// or handing the unit to a new installer company).
+static void pollPairButton(uint32_t now) {
+  bool down = digitalRead(PAIR_BUTTON_PIN) == LOW;
+  if (down && buttonDownAtMs == 0) {
+    buttonDownAtMs = now;
+    forgetDone = false;
+  } else if (down && !forgetDone && now - buttonDownAtMs >= FORGET_HOLD_MS) {
+    forgetDone = true;
+    pairingOpenUntilMs = 0;
+    NimBLEServer* server = NimBLEDevice::getServer();
+    for (uint16_t h : server->getPeerDevices()) server->disconnect(h);
+    delay(200);  // let the disconnects finish: a bond in use by a live link can't be deleted
+    NimBLEDevice::deleteAllBonds();
+    Serial.println("[sec] all bonds deleted");
+  } else if (!down && buttonDownAtMs != 0) {
+    uint32_t held = now - buttonDownAtMs;
+    buttonDownAtMs = 0;
+    if (held >= 50 && !forgetDone) {  // 50 ms debounce
+      pairingOpenUntilMs = now + PAIRING_WINDOW_MS;
+      if (pairingOpenUntilMs == 0) pairingOpenUntilMs = 1;
+      Serial.println("[sec] pairing window open for 120 s");
+    }
+  }
+}
+
+// Drops every link that is not encrypted yet, i.e. the phone whose pairing we just refused.
+static void enforcePairingRejection() {
+  if (!rejectPairing) return;
+  rejectPairing = false;
+  NimBLEServer* server = NimBLEDevice::getServer();
+  for (uint16_t h : server->getPeerDevices()) {
+    if (!server->getPeerInfoByHandle(h).isEncrypted()) server->disconnect(h);
+  }
+}
+
 // ---- OLED status screen ------------------------------------------------------------------------
 #if HAS_OLED
 static const char* stateLabel() {
@@ -393,7 +450,9 @@ static void drawOled(uint32_t now, bool connected, bool identifying) {
   oled.setCursor(0, 40);
   oled.printf("%.1f V  %+.1f A", voltage, current);
   oled.setCursor(0, 54);
-  if (faultCode != FAULT_NONE) {
+  if (pairingWindowOpen()) {
+    oled.printf("Pairing open %lus", (unsigned long)((pairingOpenUntilMs - now) / 1000));
+  } else if (faultCode != FAULT_NONE) {
     oled.printf("Fault 0x%04X", faultCode);
   } else {
     oled.printf("Wi-Fi: %s", wifiLabel());
@@ -408,6 +467,7 @@ static void drawOled(uint32_t now, bool connected, bool identifying) {
 void setup() {
   Serial.begin(115200);
   pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(PAIR_BUTTON_PIN, INPUT_PULLUP);
   randomSeed(esp_random());
   // Keep provisioned Wi-Fi credentials in RAM only, so a demo board never stores a real passphrase in flash.
   WiFi.persistent(false);
@@ -470,7 +530,8 @@ void setup() {
   adv->start();
 
   lastTickMs = millis();
-  Serial.printf("[ble] advertising as %s\n", name);
+  Serial.printf("[ble] advertising as %s (%d bonded phone(s))\n", name, NimBLEDevice::getNumBonds());
+  Serial.println("[sec] press BOOT to allow a new phone to pair, hold 5 s to forget all phones");
 }
 
 void loop() {
@@ -488,11 +549,18 @@ void loop() {
 
   pollWifi();
   if (passkeyVisible && now - passkeyShownAtMs > PASSKEY_SHOW_MS) passkeyVisible = false;
+  pollPairButton(now);
+  enforcePairingRejection();
+  if (pairingOpenUntilMs != 0 && !pairingWindowOpen()) {
+    pairingOpenUntilMs = 0;
+    Serial.println("[sec] pairing window closed");
+  }
 
-  // Identify: fast blink; otherwise LED on while connected.
+  // Identify: fast blink; pairing window: slow blink; otherwise LED on while connected.
   bool connected = NimBLEDevice::getServer()->getConnectedCount() > 0;
   bool identifying = now < identifyUntilMs;
-  digitalWrite(LED_BUILTIN, identifying ? (now / 100) % 2 : connected);
+  bool led = identifying ? (now / 100) % 2 : pairingWindowOpen() ? (now / 500) % 2 : connected;
+  digitalWrite(LED_BUILTIN, led);
 #if HAS_OLED
   drawOled(now, connected, identifying);
 #endif
