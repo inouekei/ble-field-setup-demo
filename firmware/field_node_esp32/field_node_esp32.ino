@@ -270,6 +270,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   // Called when encryption is up (new pairing, or a bonded phone reconnecting).
   // Refuse links that are encrypted but not MITM-protected (e.g. a phone that forced "Just Works").
   void onAuthenticationComplete(NimBLEConnInfo& info) override {
+    bool wasNewPairing = passkeyVisible;  // false when a bonded phone just re-encrypted
     passkeyVisible = false;
     if (!info.isEncrypted() || !info.isAuthenticated()) {
       Serial.println("[sec] link not authenticated, disconnecting");
@@ -277,7 +278,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
       return;
     }
     Serial.printf("[sec] secured: bonded=%d key=%u bytes\n", info.isBonded(), info.getSecKeySize());
-    pairingOpenUntilMs = 0;  // one phone per button press
+    if (wasNewPairing) pairingOpenUntilMs = 0;  // one new phone per button press
   }
 };
 
