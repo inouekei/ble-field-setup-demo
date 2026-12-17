@@ -10,6 +10,11 @@
  * core/src/main/kotlin/dev/fieldsetup/core/sim/SimulatedFieldNode.kt so the app
  * behaves the same with real hardware and in demo mode.
  *
+ * Security: every Field Node characteristic requires an encrypted, authenticated link
+ * (LE Secure Connections, passkey entry, bonding). The 6-digit passkey is random per pairing
+ * and is shown only on the OLED and the serial monitor, so pairing proves physical access.
+ * See docs/security.md.
+ *
  * No real power electronics are involved: all telemetry is simulated.
  */
 #include <Arduino.h>
@@ -46,7 +51,7 @@ static uint32_t lastDrawMs = 0;
 
 static const uint8_t PROTOCOL_VERSION = 1;
 static const char* MODEL = "FN-ESP32-1";
-static const char* FIRMWARE = "1.0.0";
+static const char* FIRMWARE = "2.0.0";
 
 #ifndef LED_BUILTIN
 #define LED_BUILTIN 2
@@ -94,6 +99,12 @@ static char bleName[12];
 static NimBLECharacteristic* statusChar;
 static NimBLECharacteristic* configChar;
 static NimBLECharacteristic* wifiStatusChar;
+
+// ---- Pairing state -------------------------------------------------------------------------
+static const uint32_t PASSKEY_SHOW_MS = 60000;  // how long the code stays on the OLED
+static uint32_t displayedPasskey = 0;
+static uint32_t passkeyShownAtMs = 0;
+static bool passkeyVisible = false;
 
 // ---- Little-endian helpers -----------------------------------------------------------------
 static void putU16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
@@ -215,6 +226,29 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     NimBLEDevice::startAdvertising();
   }
   void onMTUChange(uint16_t mtu, NimBLEConnInfo& info) override { Serial.printf("[ble] MTU %u\n", mtu); }
+
+  // Called when a phone starts pairing. We have a display but no keyboard (DISPLAY_ONLY), so the
+  // stack picks "passkey entry": we show a code and the installer types it on the phone.
+  // A fresh random code each time: a fixed code printed in a manual would let anyone pair.
+  uint32_t onPassKeyDisplay() override {
+    displayedPasskey = esp_random() % 1000000;
+    passkeyShownAtMs = millis();
+    passkeyVisible = true;
+    Serial.printf("[sec] pairing requested, passkey %06lu\n", (unsigned long)displayedPasskey);
+    return displayedPasskey;
+  }
+
+  // Called when encryption is up (new pairing, or a bonded phone reconnecting).
+  // Refuse links that are encrypted but not MITM-protected (e.g. a phone that forced "Just Works").
+  void onAuthenticationComplete(NimBLEConnInfo& info) override {
+    passkeyVisible = false;
+    if (!info.isEncrypted() || !info.isAuthenticated()) {
+      Serial.println("[sec] link not authenticated, disconnecting");
+      NimBLEDevice::getServer()->disconnect(info);
+      return;
+    }
+    Serial.printf("[sec] secured: bonded=%d key=%u bytes\n", info.isBonded(), info.getSecKeySize());
+  }
 };
 
 class ConfigCallbacks : public NimBLECharacteristicCallbacks {
@@ -328,6 +362,18 @@ static void drawOled(uint32_t now, bool connected, bool identifying) {
   oled.clearDisplay();
   oled.setTextColor(SSD1306_WHITE);
 
+  if (passkeyVisible) {  // pairing in progress: the code is the only thing on screen
+    oled.setTextSize(1);
+    oled.setCursor(0, 0);
+    oled.print("Pairing code");
+    oled.setTextSize(3);
+    oled.setCursor(10, 24);
+    oled.printf("%06lu", (unsigned long)displayedPasskey);
+    oled.invertDisplay(false);
+    oled.display();
+    return;
+  }
+
   oled.setTextSize(1);
   oled.setCursor(0, 0);
   oled.print(bleName);
@@ -378,15 +424,23 @@ void setup() {
 
   NimBLEDevice::init(name);
   NimBLEDevice::setMTU(185);
+  // bonding = remember the phone, mitm = require passkey (no "Just Works"), sc = LE Secure Connections
+  // (ECDH key exchange, so a sniffer that records the pairing still can't derive the key).
+  NimBLEDevice::setSecurityAuth(true, true, true);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
   NimBLEServer* server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 
   NimBLEService* svc = server->createService(SERVICE_UUID);
-  statusChar = svc->createCharacteristic(STATUS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
-  configChar = svc->createCharacteristic(CONFIG_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
-  NimBLECharacteristic* wifiProv = svc->createCharacteristic(WIFI_PROVISION_UUID, NIMBLE_PROPERTY::WRITE);
-  wifiStatusChar = svc->createCharacteristic(WIFI_STATUS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
-  NimBLECharacteristic* command = svc->createCharacteristic(COMMAND_UUID, NIMBLE_PROPERTY::WRITE);
+  // *_ENC + *_AUTHEN: the stack itself answers "insufficient authentication" to an unpaired phone,
+  // before our callbacks run. The CCCDs (notification switches) inherit the read requirement.
+  const uint16_t R = NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::READ_AUTHEN;
+  const uint16_t W = NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN;
+  statusChar = svc->createCharacteristic(STATUS_UUID, R | NIMBLE_PROPERTY::NOTIFY);
+  configChar = svc->createCharacteristic(CONFIG_UUID, R | W);
+  NimBLECharacteristic* wifiProv = svc->createCharacteristic(WIFI_PROVISION_UUID, W);
+  wifiStatusChar = svc->createCharacteristic(WIFI_STATUS_UUID, R | NIMBLE_PROPERTY::NOTIFY);
+  NimBLECharacteristic* command = svc->createCharacteristic(COMMAND_UUID, W);
 
   configChar->setCallbacks(new ConfigCallbacks());
   wifiProv->setCallbacks(new WifiProvisionCallbacks());
@@ -400,7 +454,8 @@ void setup() {
   publishWifiStatus(false);
   svc->start();
 
-  // Standard Device Information Service
+  // Standard Device Information Service. Left readable without pairing on purpose: the app checks
+  // model and firmware version before asking the installer to pair, and none of it is secret.
   NimBLEService* dis = server->createService("180A");
   dis->createCharacteristic("2A24", NIMBLE_PROPERTY::READ)->setValue(std::string(MODEL));
   dis->createCharacteristic("2A25", NIMBLE_PROPERTY::READ)->setValue(std::string(serial));
@@ -432,6 +487,7 @@ void loop() {
   }
 
   pollWifi();
+  if (passkeyVisible && now - passkeyShownAtMs > PASSKEY_SHOW_MS) passkeyVisible = false;
 
   // Identify: fast blink; otherwise LED on while connected.
   bool connected = NimBLEDevice::getServer()->getConnectedCount() > 0;
