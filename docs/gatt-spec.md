@@ -25,6 +25,14 @@ protocol version byte so mismatched firmware is detected instead of misread.
 
 (`…` = `-10c6-4b96-84a6-cfcf3cde2279`)
 
+### Security (firmware 2.x)
+
+Every characteristic of this service, including the notification CCCDs, requires an **encrypted link
+authenticated with MITM protection** (LE Secure Connections, passkey entry, bonding). Unpaired access gets
+ATT error `0x05` Insufficient Authentication. The device has IO capability *DisplayOnly* and shows a random
+6-digit passkey. New phones can pair only within 2 minutes of a short press on the device's BOOT button.
+See [security.md](security.md). The byte formats below are unchanged from firmware 1.x.
+
 ### Status (16 bytes)
 
 | Offset | Type | Field | Unit / values |
@@ -87,8 +95,8 @@ Unknown types are skipped, so fields can be added without breaking older firmwar
 The payload can exceed the default ATT MTU; the app requests MTU 185, and Android falls back
 to a long (prepared) write if the phone refuses. The value is never readable back.
 
-> Demo limitation: credentials travel over an unencrypted link. A production device should
-> require LE Secure Connections pairing (or application-level encryption) for this characteristic.
+Credentials are protected by link-layer encryption (see *Security* above). Firmware 1.x sent them over an
+unencrypted link.
 
 ### Wi-Fi Status (2 bytes)
 
@@ -104,12 +112,14 @@ to a long (prepared) write if the phone refuses. The value is never readable bac
 | `0x01` | – | Clear fault |
 | `0x02` | – | Reboot (the link drops; the app reconnects automatically) |
 | `0x03` | – | Identify: blink LED for 5 s |
-| `0x10` | u16 error code | Demo only: raise the given fault |
+| `0x10` | u16 error code | Demo builds only (`ENABLE_DEMO_COMMANDS=1`, firmware revision ends in `-demo`): raise the given fault. Ignored otherwise. |
 
 ## Device Information service `0x180A`
+
+Readable without pairing, so the app can confirm the unit before asking the installer to pair.
 
 | Characteristic | UUID | Example |
 |---|---|---|
 | Model Number | `0x2A24` | `FN-ESP32-1` |
 | Serial Number | `0x2A25` | `A1B2C3D4E5F6` |
-| Firmware Revision | `0x2A26` | `1.0.0` |
+| Firmware Revision | `0x2A26` | `2.0.0` (`2.0.0-demo` with demo commands) |

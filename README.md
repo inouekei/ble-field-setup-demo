@@ -35,6 +35,9 @@ buildings. This project is a compact, end-to-end example of that kind of app, in
 - **Automatic reconnection** with exponential backoff and jitter, visible in an always-on status banner
 - **CSV export** of telemetry, shared through the Android share sheet
 - **Protocol trace**: timestamped TX/RX hex log for debugging with firmware engineers
+- **Secure pairing** (v2): LE Secure Connections with a random 6-digit passkey shown on the device, a 2-minute
+  pairing window opened by a button press, and clear recovery steps for failed or stale pairings
+  ([security model](docs/security.md))
 - **Demo mode**: the whole app runs against an in-process simulator, no hardware needed
 
 ## Android BLE pitfalls handled
@@ -51,6 +54,8 @@ buildings. This project is a compact, end-to-end example of that kind of app, in
 | Scanning more than ~5 times / 30 s is throttled | Bounded 15 s scans and an explicit "scanning too frequently" message |
 | A "successful" write doesn't mean the device accepted the value | Reads the config back after every write and reports mismatches |
 | Firmware and app versions drift | Version byte in every structured payload; strict length checks; unknown fault codes shown, not crashed on |
+| Reading a protected characteristic starts pairing implicitly, and the read may fail or hang; GATT calls during bonding get dropped | Pairs explicitly with `createBond()` after service discovery and waits for `ACTION_BOND_STATE_CHANGED` before any protected operation |
+| The phone keeps a bond the device has deleted, and apps can't remove bonds | Detects the failure (status 5/15/137 or link loss right after connecting while bonded) and offers a shortcut to Bluetooth settings ([`PairingErrors`](core/src/main/kotlin/dev/fieldsetup/core/security/PairingErrors.kt)) |
 
 ## Architecture
 
@@ -102,16 +107,25 @@ shared by the unit tests.
    state. Boards without a display are detected at boot and run without it.
 2. Open `firmware/field_node_esp32/field_node_esp32.ino`, select your board, and upload.
    If the upload fails on a board with a CH340 USB chip, lower the upload speed to 115200.
-3. The board advertises as `FN-XXXX`. Open the app, tap **Scan**, and connect.
-   The serial monitor (115200 baud) logs connections, config writes and Wi-Fi joins.
+3. The board advertises as `FN-XXXX`. **Press the BOOT button once** (the LED blinks slowly for 2 minutes),
+   then open the app, tap **Scan**, and connect.
+4. Android asks for a pairing code. Type the 6-digit code shown on the OLED (or in the serial monitor at
+   115200 baud). The phone stays paired: later connections need no button and no code.
+   Holding BOOT for 5 seconds makes the board forget all phones; then also choose *Forget* for `FN-XXXX`
+   in the phone's Bluetooth settings (the app's Settings tab has a shortcut).
+5. To try the fault screens on hardware, build with `#define ENABLE_DEMO_COMMANDS 1`.
+   The serial monitor also logs connections, pairing, config writes and Wi-Fi joins.
 
-Tested end to end with an ESP32-WROOM-32 DevKit V1 board (esp32 core 4.0.0, NimBLE-Arduino 2.6.0)
+v1 (no pairing) is kept under the [`v1.0.0`](../../tree/v1.0.0) tag.
+
+v1 was tested end to end with an ESP32-WROOM-32 DevKit V1 board (esp32 core 4.0.0, NimBLE-Arduino 2.6.0)
 and an Android 14 phone.
 
 ### 3. With a second phone instead of an ESP32
 
 Configure the GATT server in [nRF Connect](https://www.nordicsemi.com/Products/Development-tools/nrf-connect-for-mobile)
 using the table in [docs/gatt-spec.md](docs/gatt-spec.md) and the hex test vector for the Status value.
+Set the characteristic permissions to "encrypted, MITM" to match firmware 2.x.
 
 ### Command line
 
@@ -126,13 +140,13 @@ using the table in [docs/gatt-spec.md](docs/gatt-spec.md) and the hex test vecto
 core/       Pure Kotlin: protocol, models, validation, reconnect, CSV, simulator (+ unit tests)
 app/        Android app: BLE client, scanner, ViewModel, Compose UI
 firmware/   ESP32 Arduino sketch implementing the Field Node
-docs/       GATT specification
+docs/       GATT specification, security model
 ```
 
 ## Known limitations
 
-- The link is not encrypted, so Wi-Fi credentials are sent in clear over BLE. A production device should
-  require LE Secure Connections pairing. This is left out to keep the demo easy to run.
+- Pairing secures the link, but the phone does not verify that the device is genuine (no per-unit certificate),
+  and any paired phone has full rights. See [Known gaps](docs/security.md#known-gaps-a-real-product-would-need-these).
 - One device at a time; no background or foreground-service connection.
 - Telemetry is simulated. No real power electronics are involved.
 
