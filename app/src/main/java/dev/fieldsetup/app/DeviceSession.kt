@@ -127,9 +127,13 @@ class DeviceSession(
         (client as? SimulatedFieldNodeClient)?.simulateLinkLoss()
     }
 
-    /** Writes the telemetry buffer to the app cache so it can be shared via FileProvider. */
+    /**
+     * Writes the telemetry buffer to the app cache so it can be shared via FileProvider.
+     * Earlier exports are deleted first: only the file being shared stays on the phone.
+     */
     fun exportCsv(cacheDir: File): File {
         val dir = File(cacheDir, "exports").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
         val stamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(Instant.now().atZone(ZoneId.systemDefault()))
         val serial = deviceInfo.value?.serialNumber ?: "unknown"
         return File(dir, "fieldnode-$serial-$stamp.csv").apply {

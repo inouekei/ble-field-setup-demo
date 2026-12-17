@@ -53,7 +53,17 @@ static uint32_t lastDrawMs = 0;
 
 static const uint8_t PROTOCOL_VERSION = 1;
 static const char* MODEL = "FN-ESP32-1";
+// Demo-only commands (0x10 raise fault) are compiled out unless this is 1. A field unit must not let
+// anyone, even a paired phone, fake a ground fault. Demo builds report "-demo" in the firmware
+// revision, so the app only shows the button when the device actually supports it.
+#ifndef ENABLE_DEMO_COMMANDS
+#define ENABLE_DEMO_COMMANDS 0
+#endif
+#if ENABLE_DEMO_COMMANDS
+static const char* FIRMWARE = "2.0.0-demo";
+#else
 static const char* FIRMWARE = "2.0.0";
+#endif
 
 #define PAIR_BUTTON_PIN 0  // the BOOT button on most dev boards (pressed = LOW)
 
@@ -332,12 +342,14 @@ class CommandCallbacks : public NimBLECharacteristicCallbacks {
       case OP_IDENTIFY:
         identifyUntilMs = millis() + 5000;
         break;
+#if ENABLE_DEMO_COMMANDS
       case OP_SIMULATE_FAULT:
         if (v.length() == 3) {
           faultCode = getU16(d + 1);
           opState = FAULT;
         }
         break;
+#endif
       default:
         Serial.printf("[cmd] unknown opcode 0x%02X\n", d[0]);
     }
