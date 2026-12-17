@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -34,10 +35,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.fieldsetup.app.DeviceSession
 import dev.fieldsetup.core.connection.ConnectionState
+import dev.fieldsetup.core.connection.Recovery
 
 private enum class DeviceTab(val title: String) { STATUS("Status"), SETTINGS("Settings"), WIFI("Wi-Fi"), LOG("Log") }
 
@@ -71,7 +74,7 @@ fun DeviceScreen(session: DeviceSession, onClose: () -> Unit) {
                 .padding(padding)
                 .fillMaxSize(),
         ) {
-            ConnectionBanner(connection)
+            ConnectionBanner(connection, isDemo = session.isDemo)
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth()) else Spacer(Modifier.size(4.dp))
             PrimaryTabRow(selectedTabIndex = tab) {
                 DeviceTab.entries.forEachIndexed { i, t ->
@@ -91,11 +94,15 @@ fun DeviceScreen(session: DeviceSession, onClose: () -> Unit) {
 
 /** Always visible, so an installer never acts on stale values without knowing it. */
 @Composable
-private fun ConnectionBanner(state: ConnectionState) {
+private fun ConnectionBanner(state: ConnectionState, isDemo: Boolean) {
+    val context = LocalContext.current
     val (text, color) = when (state) {
         ConnectionState.Disconnected -> "Disconnected" to StateColors.idle
         ConnectionState.Connecting -> "Connecting…" to StateColors.discharging
         ConnectionState.Initializing -> "Setting up connection…" to StateColors.discharging
+        ConnectionState.Pairing ->
+            (if (isDemo) "Pairing (simulated)…" else "Pairing: type the 6-digit code shown on the device") to
+                StateColors.discharging
         is ConnectionState.Ready -> "Connected · MTU ${state.mtu}" to StateColors.charging
         is ConnectionState.Reconnecting ->
             "Connection lost. Retrying (attempt ${state.attempt}) in ${state.nextRetryMs / 1000.0}s" to
@@ -110,7 +117,7 @@ private fun ConnectionBanner(state: ConnectionState) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (state is ConnectionState.Connecting || state is ConnectionState.Initializing ||
-            state is ConnectionState.Reconnecting
+            state is ConnectionState.Pairing || state is ConnectionState.Reconnecting
         ) {
             CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = color)
         } else {
@@ -121,6 +128,9 @@ private fun ConnectionBanner(state: ConnectionState) {
             )
         }
         Spacer(Modifier.width(8.dp))
-        Text(text, style = MaterialTheme.typography.labelLarge)
+        Text(text, style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+        if (state is ConnectionState.Failed && state.recovery == Recovery.OPEN_BLUETOOTH_SETTINGS) {
+            TextButton(onClick = { openBluetoothSettings(context) }) { Text("Bluetooth settings") }
+        }
     }
 }

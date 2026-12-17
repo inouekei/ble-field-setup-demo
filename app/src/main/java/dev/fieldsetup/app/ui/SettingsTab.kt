@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -40,6 +41,7 @@ import dev.fieldsetup.core.protocol.ConfigValidator
 @Composable
 fun SettingsTab(session: DeviceSession, enabled: Boolean) {
     val deviceConfig by session.config.collectAsStateWithLifecycle()
+    val deviceInfo by session.deviceInfo.collectAsStateWithLifecycle()
     val current = deviceConfig
     if (current == null) {
         Text("Reading settings from device…", Modifier.padding(16.dp))
@@ -111,12 +113,27 @@ fun SettingsTab(session: DeviceSession, enabled: Boolean) {
             OutlinedButton(enabled = enabled, onClick = { session.send(DeviceCommand.Reboot, "Reboot requested") }) {
                 Text("Reboot")
             }
-            OutlinedButton(
-                enabled = enabled,
-                onClick = {
-                    session.send(DeviceCommand.SimulateFault(FaultCode.OVER_TEMPERATURE), "Demo fault injected")
-                },
-            ) { Text("Inject demo fault") }
+            // Production firmware ignores this command; only the simulator and "-demo" builds accept it.
+            if (session.isDemo || deviceInfo?.firmwareVersion?.endsWith("-demo") == true) {
+                OutlinedButton(
+                    enabled = enabled,
+                    onClick = {
+                        session.send(DeviceCommand.SimulateFault(FaultCode.OVER_TEMPERATURE), "Demo fault injected")
+                    },
+                ) { Text("Inject demo fault") }
+            }
+        }
+
+        if (!session.isDemo) {
+            val context = LocalContext.current
+            Text("Security", style = MaterialTheme.typography.labelLarge)
+            OutlinedButton(onClick = { openBluetoothSettings(context) }) { Text("Forget this device on this phone") }
+            Text(
+                "Opens Bluetooth settings: choose the device, then Forget. To pair again, press the BOOT button " +
+                    "on the device first. Holding BOOT for 5 seconds makes the device forget every phone.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

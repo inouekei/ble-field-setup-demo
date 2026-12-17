@@ -19,6 +19,7 @@ import dev.fieldsetup.core.protocol.ProtocolException
 import dev.fieldsetup.core.sim.SimulatedFieldNode
 import dev.fieldsetup.core.sim.SimulatedFieldNodeClient
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -103,6 +104,28 @@ class SimulationTest {
         assertEquals(3_000, client.readConfig().maxPowerWatts)
         client.disconnect()
         assertEquals(ConnectionState.Disconnected, client.connectionState.value)
+    }
+
+    @Test
+    fun `client pairs on first connect only`() = runTest {
+        val client = SimulatedFieldNodeClient(
+            scope = backgroundScope,
+            reconnectPolicy = ReconnectPolicy(initialDelayMs = 100, jitter = 0.0, maxAttempts = 3),
+            failedReconnectAttempts = 0,
+        )
+        client.connect()
+        advanceTimeBy(400)
+        assertEquals(ConnectionState.Pairing, client.connectionState.value)
+        advanceTimeBy(2_000)
+        assertTrue(client.connectionState.value is ConnectionState.Ready)
+
+        // A reconnect reuses the bond: no second pairing.
+        val seen = mutableListOf<ConnectionState>()
+        backgroundScope.launch { client.connectionState.collect { seen += it } }
+        client.simulateLinkLoss()
+        advanceTimeBy(2_000)
+        assertTrue(client.connectionState.value is ConnectionState.Ready)
+        assertTrue(ConnectionState.Pairing !in seen)
     }
 
     @Test

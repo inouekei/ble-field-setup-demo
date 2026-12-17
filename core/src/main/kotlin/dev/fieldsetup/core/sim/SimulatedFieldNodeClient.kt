@@ -55,6 +55,9 @@ class SimulatedFieldNodeClient(
 
     private var linkJob: Job? = null
 
+    /** Like a real phone, the simulator pairs once per session and reconnects with the stored bond. */
+    private var bonded = false
+
     override suspend fun connect() {
         if (linkJob?.isActive == true) return
         linkJob = scope.launch { runLink() }
@@ -78,6 +81,13 @@ class SimulatedFieldNodeClient(
         _connectionState.value = ConnectionState.Connecting
         log(ProtocolEvent.Kind.INFO, "Connecting to ${device.info.model}")
         delay(latencyMs * 5)
+        if (!bonded) {
+            _connectionState.value = ConnectionState.Pairing
+            log(ProtocolEvent.Kind.INFO, "Not paired yet: pairing (simulated passkey entry)")
+            delay(latencyMs * 5)
+            bonded = true
+            log(ProtocolEvent.Kind.INFO, "Paired: link is encrypted and authenticated")
+        }
         establish()
         streamNotifications()
     }
