@@ -55,6 +55,7 @@ buildings. This project is a compact, end-to-end example of that kind of app, in
 | A "successful" write doesn't mean the device accepted the value | Reads the config back after every write and reports mismatches |
 | Firmware and app versions drift | Version byte in every structured payload; strict length checks; unknown fault codes shown, not crashed on |
 | Reading a protected characteristic starts pairing implicitly, and the read may fail or hang; GATT calls during bonding get dropped | Pairs explicitly with `createBond()` after service discovery and waits for `ACTION_BOND_STATE_CHANGED` before any protected operation |
+| `ACTION_BOND_STATE_CHANGED` never reaches a `RECEIVER_NOT_EXPORTED` receiver on some phones (seen on a Pixel; the Bluetooth stack is a separate app since Android 13) | Exported receiver (it's a protected broadcast) plus polling `bondState` every 500 ms |
 | The phone keeps a bond the device has deleted, and apps can't remove bonds | Detects the failure (status 5/15/137 or link loss right after connecting while bonded) and offers a shortcut to Bluetooth settings ([`PairingErrors`](core/src/main/kotlin/dev/fieldsetup/core/security/PairingErrors.kt)) |
 
 ## Architecture
@@ -117,6 +118,10 @@ shared by the unit tests.
    The serial monitor also logs connections, pairing, config writes and Wi-Fi joins.
 
 v1 (no pairing) is kept under the [`v1.0.0`](../../tree/v1.0.0) tag.
+
+v2 was tested on the same ESP32 board (no OLED: passkey read from the serial monitor) with a Pixel phone:
+pairing refused outside the window, passkey pairing, reconnect without a code, settings write/read-back over
+the encrypted link, and forgetting all phones with a 5-second BOOT press.
 
 v1 was tested end to end with an ESP32-WROOM-32 DevKit V1 board (esp32 core 4.0.0, NimBLE-Arduino 2.6.0)
 and an Android 14 phone.

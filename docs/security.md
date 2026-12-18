@@ -48,6 +48,12 @@ connectGatt → discoverServices → requestMtu        (only unprotected attribu
    → enable notifications → read status → Ready
 ```
 
+The bond result is read two ways: the `ACTION_BOND_STATE_CHANGED` broadcast and polling `bondState` every 500 ms.
+On a Pixel the broadcast did not reach a `RECEIVER_NOT_EXPORTED` receiver (the Bluetooth stack is a
+separate app since Android 13), and the app sat in *Pairing* after a successful pairing. The receiver is now
+exported (the broadcast is protected, so other apps can't fake it) and polling covers any phone where it still
+doesn't arrive.
+
 Why pair explicitly instead of letting the first protected read trigger it: on many phones the read that
 triggers pairing fails or hangs, and GATT calls made while bonding is in progress can be dropped. Waiting for
 the bond result first makes the behavior the same on every Android version.
@@ -55,6 +61,12 @@ the bond result first makes the behavior the same on every Android version.
 A *stale bond* (the phone still has a key the device deleted) shows up as GATT status 5/15/137 or as repeated
 link loss right after connecting. [`PairingErrors`](../core/src/main/kotlin/dev/fieldsetup/core/security/PairingErrors.kt)
 turns both into "forget the device in Bluetooth settings", with a button that opens them.
+In the hardware test, a Pixel instead dropped its old key and started a fresh pairing (passkey
+dialog) by itself, so the user only had to open the pairing window again. Other phones may behave differently,
+which is why both paths are handled.
+
+When the device refuses a pairing (outside the window), Android reports it to the user as "incorrect PIN or
+passkey": it can't tell a refusal from a wrong code. The app's message covers all three causes for that reason.
 
 ## Known gaps (a real product would need these)
 
