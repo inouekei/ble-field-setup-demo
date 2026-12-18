@@ -263,12 +263,15 @@ class BleFieldNodeClient(
                 }
             }
         }
-        // A system broadcast, so it reaches a non-exported receiver.
+        // Since Android 13 the Bluetooth stack runs as its own app (a Mainline module), not as part of the
+        // system server, so a RECEIVER_NOT_EXPORTED receiver may never get this broadcast (seen on a Pixel:
+        // the dialog finished but the app sat in "Pairing"). ACTION_BOND_STATE_CHANGED is a protected
+        // broadcast that other apps can't send, so exporting the receiver is safe.
         ContextCompat.registerReceiver(
             context,
             receiver,
             IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
-            ContextCompat.RECEIVER_NOT_EXPORTED,
+            ContextCompat.RECEIVER_EXPORTED,
         )
         try {
             when (device.bondState) {
@@ -276,11 +279,21 @@ class BleFieldNodeClient(
                 BluetoothDevice.BOND_BONDING -> Unit // Android already started it; just wait
                 else -> if (!device.createBond()) throw GattException("createBond was rejected by the Bluetooth stack")
             }
-            // Fallback to the current bond state on timeout: a device using a random (private) address
-            // can be reported under its identity address in the broadcast, which our filter would miss.
-            // The ESP32 firmware uses its public address, so this is only a safety net.
-            val outcome = withTimeoutOrNull(PAIRING_TIMEOUT_MS) { result.await() }
-                ?: device.bondState.takeIf { it == BluetoothDevice.BOND_BONDED }
+            // The broadcast is the fast path. Polling bondState as well covers phones where the broadcast
+            // doesn't reach us, and devices with a private address that the broadcast reports under a
+            // different (identity) address than the one we filter on.
+            val outcome = withTimeoutOrNull(PAIRING_TIMEOUT_MS) {
+                var sawBonding = false
+                while (!result.isCompleted) {
+                    when (device.bondState) {
+                        BluetoothDevice.BOND_BONDED -> result.complete(BluetoothDevice.BOND_BONDED)
+                        BluetoothDevice.BOND_BONDING -> sawBonding = true
+                        BluetoothDevice.BOND_NONE -> if (sawBonding) result.complete(BluetoothDevice.BOND_NONE)
+                    }
+                    if (!result.isCompleted) delay(BOND_POLL_MS)
+                }
+                result.await()
+            }
             when (outcome) {
                 BluetoothDevice.BOND_BONDED -> log(ProtocolEvent.Kind.INFO, "Paired: link is encrypted and authenticated")
                 null -> throw FatalBleException(PairingProblem.PairingTimedOut)
@@ -490,6 +503,7 @@ class BleFieldNodeClient(
         const val OP_TIMEOUT_MS = 5_000L
         /** Matches how long the firmware keeps the code on its display. */
         const val PAIRING_TIMEOUT_MS = 60_000L
+        const val BOND_POLL_MS = 500L
 
         fun describeStatus(status: Int): String = when (status) {
             BluetoothGatt.GATT_SUCCESS -> "success"
