@@ -9,12 +9,18 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import dev.fieldsetup.core.FieldNodeClient
 import dev.fieldsetup.core.ProtocolEvent
 import dev.fieldsetup.core.connection.ConnectionState
 import dev.fieldsetup.core.connection.ReconnectPolicy
+import dev.fieldsetup.core.connection.Recovery
 import dev.fieldsetup.core.model.DeviceCommand
 import dev.fieldsetup.core.model.DeviceConfig
 import dev.fieldsetup.core.model.DeviceInfo
@@ -25,6 +31,8 @@ import dev.fieldsetup.core.protocol.FieldNodeCodec
 import dev.fieldsetup.core.protocol.FieldNodeGatt
 import dev.fieldsetup.core.protocol.ProtocolException
 import dev.fieldsetup.core.protocol.toHex
+import dev.fieldsetup.core.security.PairingErrors
+import dev.fieldsetup.core.security.PairingProblem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -39,15 +47,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Clock
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 
-/** A GATT failure we can retry (link loss, status 133, timeout). */
-class GattException(message: String) : Exception(message)
+/** A GATT failure we can retry (link loss, status 133, timeout). [status] is set when the device answered. */
+class GattException(message: String, val status: Int? = null) : Exception(message)
 
-/** A failure retrying won't fix (Bluetooth off, wrong device, protocol mismatch). */
-class FatalBleException(message: String) : Exception(message)
+/** A failure retrying won't fix (Bluetooth off, wrong device, protocol mismatch, failed pairing). */
+class FatalBleException(message: String, val recovery: Recovery = Recovery.NONE) : Exception(message) {
+    constructor(problem: PairingProblem) : this(problem.message, problem.recovery)
+}
 
 /**
  * [FieldNodeClient] over Android's BluetoothGatt.
@@ -60,6 +71,10 @@ class FatalBleException(message: String) : Exception(message)
  *  - the callback completes the single in-flight [CompletableDeferred];
  *  - a supervisor coroutine owns the connection and reconnects with [ReconnectPolicy]
  *    until [disconnect] is called.
+ *
+ * Security: the Field Node service needs an encrypted, authenticated (passkey) link. We pair
+ * explicitly with createBond() right after service discovery and wait for the result before
+ * touching any protected characteristic. See [ensureBonded].
  */
 @SuppressLint("MissingPermission") // The UI only creates this client after BlePermissions.hasAll().
 class BleFieldNodeClient(
@@ -119,11 +134,19 @@ class BleFieldNodeClient(
             } catch (e: FatalBleException) {
                 releaseGatt()
                 log(ProtocolEvent.Kind.ERROR, e.message ?: "Fatal error")
-                _connectionState.value = ConnectionState.Failed(e.message ?: "Fatal error")
+                _connectionState.value = ConnectionState.Failed(e.message ?: "Fatal error", e.recovery)
                 return
             } catch (e: TimeoutCancellationException) {
                 "Timed out"
             } catch (e: GattException) {
+                // "Insufficient authentication" won't go away by retrying: stop and tell the installer why.
+                val problem = e.status?.let { PairingErrors.classifyGattFailure(it, phoneHasBond = isBonded()) }
+                if (problem != null) {
+                    releaseGatt()
+                    log(ProtocolEvent.Kind.ERROR, "${e.message} → ${problem.message}")
+                    _connectionState.value = ConnectionState.Failed(problem.message, problem.recovery)
+                    return
+                }
                 e.message ?: "GATT error"
             } catch (e: ProtocolException) {
                 // Firmware sent bytes we can't decode. Retrying will get the same bytes.
@@ -140,7 +163,17 @@ class BleFieldNodeClient(
             attempt++
             val wait = reconnectPolicy.delayFor(attempt)
             if (wait == null) {
-                _connectionState.value = ConnectionState.Failed("Gave up after ${attempt - 1} attempts: $reason")
+                // A device that has forgotten our bond often just drops the link when encryption fails,
+                // with no clear status code. If we hold a bond, point at the likely fix.
+                _connectionState.value = if (isBonded()) {
+                    ConnectionState.Failed(
+                        "Gave up after ${attempt - 1} attempts: $reason. If the device's pairings were reset, " +
+                            "forget it in Bluetooth settings and connect again.",
+                        Recovery.OPEN_BLUETOOTH_SETTINGS,
+                    )
+                } else {
+                    ConnectionState.Failed("Gave up after ${attempt - 1} attempts: $reason")
+                }
                 return
             }
             _connectionState.value = ConnectionState.Reconnecting(attempt, wait, reason)
@@ -182,12 +215,93 @@ class BleFieldNodeClient(
         }
         log(ProtocolEvent.Kind.INFO, "MTU $negotiatedMtu")
 
+        // Everything above used only unprotected attributes. Pair before touching the rest.
+        ensureBonded(device)
+        _connectionState.value = ConnectionState.Initializing
+
         enableNotifications(FieldNodeGatt.STATUS)
         enableNotifications(FieldNodeGatt.WIFI_STATUS)
         _wifiStatus.value = FieldNodeCodec.decodeWifiStatus(read("WifiStatus", FieldNodeGatt.WIFI_STATUS))
         _status.value = FieldNodeCodec.decodeStatus(read("Status", FieldNodeGatt.STATUS))
 
         _connectionState.value = ConnectionState.Ready(negotiatedMtu)
+    }
+
+    private fun isBonded(): Boolean =
+        adapter?.getRemoteDevice(address)?.bondState == BluetoothDevice.BOND_BONDED
+
+    /**
+     * Makes sure the phone and the device share a bond (long-term key), creating one if needed.
+     *
+     * Why explicitly: if we simply read a protected characteristic, Android starts pairing by itself,
+     * but the read that triggered it may fail or hang depending on the phone, and any GATT call made
+     * while bonding is in progress can be dropped. Pairing first, then waiting for the result, is
+     * predictable on every Android version.
+     *
+     * Android shows its own passkey dialog; the app never sees the code.
+     */
+    private suspend fun ensureBonded(device: BluetoothDevice) {
+        if (device.bondState == BluetoothDevice.BOND_BONDED) {
+            // Android re-encrypts with the stored key automatically on the first protected access.
+            log(ProtocolEvent.Kind.INFO, "Already paired with this device")
+            return
+        }
+        _connectionState.value = ConnectionState.Pairing
+        log(ProtocolEvent.Kind.INFO, "Not paired yet: requesting pairing (enter the code shown on the device)")
+
+        val result = CompletableDeferred<Int>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                val d = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                if (d?.address != address) return
+                val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                val previous = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                when {
+                    state == BluetoothDevice.BOND_BONDED -> result.complete(state)
+                    // BONDING → NONE: wrong code, dialog cancelled, or the device refused (not in pairing mode).
+                    state == BluetoothDevice.BOND_NONE && previous == BluetoothDevice.BOND_BONDING -> result.complete(state)
+                }
+            }
+        }
+        // Since Android 13 the Bluetooth stack runs as its own app (a Mainline module), not as part of the
+        // system server, so a RECEIVER_NOT_EXPORTED receiver may never get this broadcast (seen on a Pixel:
+        // the dialog finished but the app sat in "Pairing"). ACTION_BOND_STATE_CHANGED is a protected
+        // broadcast that other apps can't send, so exporting the receiver is safe.
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        try {
+            when (device.bondState) {
+                BluetoothDevice.BOND_BONDED -> return // finished between the check above and registering
+                BluetoothDevice.BOND_BONDING -> Unit // Android already started it; just wait
+                else -> if (!device.createBond()) throw GattException("createBond was rejected by the Bluetooth stack")
+            }
+            // The broadcast is the fast path. Polling bondState as well covers phones where the broadcast
+            // doesn't reach us, and devices with a private address that the broadcast reports under a
+            // different (identity) address than the one we filter on.
+            val outcome = withTimeoutOrNull(PAIRING_TIMEOUT_MS) {
+                var sawBonding = false
+                while (!result.isCompleted) {
+                    when (device.bondState) {
+                        BluetoothDevice.BOND_BONDED -> result.complete(BluetoothDevice.BOND_BONDED)
+                        BluetoothDevice.BOND_BONDING -> sawBonding = true
+                        BluetoothDevice.BOND_NONE -> if (sawBonding) result.complete(BluetoothDevice.BOND_NONE)
+                    }
+                    if (!result.isCompleted) delay(BOND_POLL_MS)
+                }
+                result.await()
+            }
+            when (outcome) {
+                BluetoothDevice.BOND_BONDED -> log(ProtocolEvent.Kind.INFO, "Paired: link is encrypted and authenticated")
+                null -> throw FatalBleException(PairingProblem.PairingTimedOut)
+                else -> throw FatalBleException(PairingProblem.PairingFailed)
+            }
+        } finally {
+            context.unregisterReceiver(receiver)
+        }
     }
 
     private fun releaseGatt() {
@@ -308,7 +422,7 @@ class BleFieldNodeClient(
         if (status == BluetoothGatt.GATT_SUCCESS) {
             op.complete(value)
         } else {
-            op.completeExceptionally(GattException("GATT error ${describeStatus(status)}"))
+            op.completeExceptionally(GattException("GATT error ${describeStatus(status)}", status))
         }
     }
 
@@ -387,6 +501,9 @@ class BleFieldNodeClient(
         const val DEFAULT_MTU = 23
         const val CONNECT_TIMEOUT_MS = 15_000L
         const val OP_TIMEOUT_MS = 5_000L
+        /** Matches how long the firmware keeps the code on its display. */
+        const val PAIRING_TIMEOUT_MS = 60_000L
+        const val BOND_POLL_MS = 500L
 
         fun describeStatus(status: Int): String = when (status) {
             BluetoothGatt.GATT_SUCCESS -> "success"
@@ -396,6 +513,8 @@ class BleFieldNodeClient(
             62 -> "62: connection failed to establish"
             133 -> "133: GATT_ERROR, generic Android stack failure"
             BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION -> "5: insufficient authentication"
+            BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION -> "15: insufficient encryption"
+            PairingErrors.AUTH_FAIL -> "137: authentication failed (stored key rejected)"
             BluetoothGatt.GATT_WRITE_NOT_PERMITTED -> "3: write not permitted"
             BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH -> "13: invalid length"
             0x80 -> "128: rejected by device (value out of range)"
