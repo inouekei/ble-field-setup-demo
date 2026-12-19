@@ -8,11 +8,11 @@ Kotlin · Jetpack Compose · Coroutines/Flow · Android BLE GATT · ESP32 (NimBL
 
 📹 **[30-second demo video](docs/demo.mp4)** (demo mode: live status, link-loss recovery, settings write, Wi-Fi provisioning, protocol trace)
 
-| Scan | Status | Settings | Wi-Fi |
-|---|---|---|---|
-| <img src="docs/images/scan.png" width="200" alt="Scan screen"> | <img src="docs/images/status.png" width="200" alt="Live status with charts"> | <img src="docs/images/settings.png" width="200" alt="Settings form"> | <img src="docs/images/wifi.png" width="200" alt="Wi-Fi provisioning"> |
+| Scan | Pairing | Status | Settings | Wi-Fi |
+|---|---|---|---|---|
+| <img src="docs/images/scan.png" width="160" alt="Scan screen"> | <img src="docs/images/pairing.png" width="160" alt="Passkey pairing with the device's 6-digit code"> | <img src="docs/images/status.png" width="160" alt="Live status over the encrypted link"> | <img src="docs/images/settings.png" width="160" alt="Settings write with read-back verification"> | <img src="docs/images/wifi.png" width="160" alt="Wi-Fi provisioning"> |
 
-<sub>Screenshots from demo mode on the Android emulator.</sub>
+<sub>Screenshots from a Pixel 6a connected to the ESP32 (v2, LE Secure Connections pairing). The demo video shows demo mode.</sub>
 
 ---
 
